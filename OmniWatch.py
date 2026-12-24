@@ -4855,9 +4855,12 @@ _publish_py_ports()
 # the visible panel that consumes this state.
 #
 # chat_events: rolling buffer of parsed event dicts in arrival order.
-# Bounded so memory doesn't grow without limit during long sessions.
-# At ~20 events/sec sustained (heavy combat) the 2000-cap deque covers
-# ~100 seconds of scrollback in memory; older lines fall off the front.
+# Bounded so memory doesn't grow without limit during long sessions, with
+# two separate budgets: player chat (say, tell, party, linkshells, Unity,
+# Assist, shout, yell, emote — _CHAT_KIND_SPECIFIC) keeps the newest
+# CHAT_KEEP_TALK lines, and everything else (battle, buffs, system...) the
+# newest CHAT_KEEP_OTHER. A long fight used to push linkshell chat out of
+# the one shared 2000-line buffer; now combat only ever displaces combat.
 # (On-disk session log added in step 9 preserves the full history.)
 #
 # Event dict shape (matches the Lua side):
@@ -4878,7 +4881,62 @@ _publish_py_ports()
 #                     decoded here. Empty for events without coloring
 #                     (most raw incoming-text lines).
 #   }
-chat_events = _collections.deque(maxlen=2000)
+CHAT_KEEP_TALK  = 2000
+CHAT_KEEP_OTHER = 2000
+
+
+class _ChatBuffer(_collections.deque):
+    """chat_events: a deque that trims player chat and everything else
+    against their own budgets, oldest first, so one can't crowd out the
+    other. Trimming runs in batches (every 100 lines past the budget) to
+    keep the per-event cost flat."""
+
+    def __init__(self):
+        super().__init__()
+        self._check_at = CHAT_KEEP_OTHER
+
+    @staticmethod
+    def _talk(ev):
+        t = ev.get("_talk")
+        if t is None:
+            try:
+                t = _chat_classify_event(ev)[1] in _CHAT_KIND_SPECIFIC
+            except Exception:
+                t = False
+            ev["_talk"] = t
+        return t
+
+    def append(self, ev):
+        self._talk(ev)
+        super().append(ev)
+        if len(self) > self._check_at:
+            self._trim()
+
+    def clear(self):
+        super().clear()
+        self._check_at = CHAT_KEEP_OTHER
+
+    def _trim(self):
+        talk = sum(1 for e in self if self._talk(e))
+        drop_talk = max(0, talk - CHAT_KEEP_TALK)
+        drop_other = max(0, (len(self) - talk) - CHAT_KEEP_OTHER)
+        if drop_talk or drop_other:
+            kept = []
+            for e in self:                      # oldest first
+                if self._talk(e):
+                    if drop_talk:
+                        drop_talk -= 1
+                        continue
+                elif drop_other:
+                    drop_other -= 1
+                    continue
+                kept.append(e)
+            super().clear()
+            self.extend(kept)
+        self._check_at = len(self) + 100
+
+
+chat_events = _ChatBuffer()
 
 # Monotonic counter for stamping each event with a stable identity.
 # Used as the cache key for _chat_wrap_cache and _chat_split_cache so
@@ -5377,7 +5435,7 @@ _chat_composer_rect_send      = None
 # Wrap cache: maps (event_id, panel_width) → list[str] of wrapped lines.
 # Invalidated implicitly when panel width changes (different cache key).
 # Old entries linger but the cap-via-events deque keeps the working set
-# bounded; chat_events.maxlen=2000 so cache size is bounded too.
+# bounded; chat_events is capped (CHAT_KEEP_TALK + CHAT_KEEP_OTHER) so cache size is bounded too.
 _chat_wrap_cache     = {}
 _chat_wrap_cache_w   = 0       # current cache's width — clear cache on change
 
@@ -7500,7 +7558,7 @@ def _chat_split_sender_cached(ev):
     result = _chat_split_sender(ev.get("text", ""), ev.get("mode", 0))
     _chat_split_cache[key] = result
     # Bounded cleanup — same rationale as _chat_wrap_cache.
-    if len(_chat_split_cache) > 4000:
+    if len(_chat_split_cache) > 2 * (CHAT_KEEP_TALK + CHAT_KEEP_OTHER):
         try:
             evict = sorted(_chat_split_cache.keys())[:1000]
             for k in evict:
@@ -7511,7 +7569,7 @@ def _chat_split_sender_cached(ev):
 
 
 # Cache: event_id → (sender_text, message_text). Same lifecycle as
-# wrap cache — bounded by chat_events.maxlen.
+# wrap cache — bounded by chat_events' two budgets.
 _chat_split_cache = {}
 
 
@@ -8155,9 +8213,9 @@ def _chat_wrap_cached(ev, body_font, cjk_font, max_width):
     _chat_wrap_cache[key] = wrapped
     # Bounded cleanup. Without this, the cache grows without limit
     # since we no longer rely on id() collisions for eviction. Cap
-    # is 2x chat_events.maxlen so there's headroom for events that
+    # is 2x the buffer's two budgets so there's headroom for events that
     # left the deque but are still being rendered this frame.
-    if len(_chat_wrap_cache) > 4000:
+    if len(_chat_wrap_cache) > 2 * (CHAT_KEEP_TALK + CHAT_KEEP_OTHER):
         # Drop the 1000 smallest keys (oldest by _seq). This is O(n)
         # but only runs when over cap; amortized cost is negligible.
         try:
@@ -12116,8 +12174,8 @@ _mw_chat_lock = threading.Lock()
 _mw_chat_cond = threading.Condition(_mw_chat_lock)   # wakes parked phone requests
 # Changes every run, so a phone holding an old run's numbers starts over.
 _mw_chat_boot = int(time.time() * 1000) & 0x7FFFFFFF
-_MW_TELL_IN_R = re.compile(r"^([A-Za-z]{3,15})>>\s?")
-_MW_TELL_OUT_R = re.compile(r"^>>([A-Za-z]{3,15})\s?:")
+_MW_TELL_IN_R = re.compile(r"^>>([A-Za-z]{3,15})\s?:\s?")
+_MW_TELL_OUT_R = re.compile(r"^([A-Za-z]{3,15})>>")
 
 
 def _mw_chat_capture(ev):
@@ -12138,6 +12196,7 @@ def _mw_chat_capture(ev):
             m = _MW_TELL_IN_R.match(text)
             if m:
                 line["from"] = m.group(1)
+                line["self"] = False     # received, even from yourself
                 _afk_on_tell(m.group(1), text[m.end():])
             else:
                 m = _MW_TELL_OUT_R.match(text)
@@ -30490,10 +30549,10 @@ def _guild_status(open_h, close_h, holiday_day, vana_hour, vana_day):
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# Where Is NM tracker (whereisnm.com)
+# Where Is NM tracker (vana-portal.com/limbus, formerly whereisnm.com)
 # ─────────────────────────────────────────────────────────────────────────
 # Crowd-sourced Limbus (Apollyon / Temenos) NM & ??? spawn tracker — the
-# same data whereisnm.com renders. Clean public REST API with NO auth
+# same data vana-portal.com/limbus renders. Clean public REST API with NO auth
 # token; we identify OmniWatch in the User-Agent and send the frontend's
 # x-client-type header. We pull the active (non-expired) report set, filter
 # to the player's server (the shared ffxi_server setting, same as DI), and
@@ -30513,7 +30572,9 @@ def _guild_status(open_h, close_h, holiday_day, vana_hour, vana_day):
 # back just the live reports (lighter than the full history the site pulls
 # to drive its expired-toggle). To show killed/expired entries later,
 # append the param and filter on the `expired` flag instead.
-WHEREISNM_API_URL = "https://whereisnm.com/api/v1/reports"
+# whereisnm.com moved to vana-portal.com (Dec 2026); the old host still
+# answers 200 with an empty list, so it fails silently rather than erroring.
+WHEREISNM_API_URL = "https://vana-portal.com/api/v1/reports"
 WHEREISNM_REFRESH_INTERVAL_SEC = 60        # 1-min cache — same posture as DI
 WHEREISNM_HTTP_TIMEOUT = 8.0
 WHEREISNM_AUTO_CYCLE_SEC = 4.0             # seconds per entry in the banner
@@ -63949,7 +64010,7 @@ def draw_campaigns_modal(surface):
         surface.blit(_gmeta_surf,
                      (guild_rect.x + 10, guild_rect.y + banner_h - 16))
 
-    # Box 4: Where Is NM (right) — whereisnm.com poller, rotating banner.
+    # Box 4: Where Is NM (right) — vana-portal.com poller, rotating banner.
     nm_rect = pygame.Rect(mx + 8 + box_w + banner_gap, mid_top, box_w, banner_h)
     pygame.draw.rect(surface, (45, 50, 62), nm_rect, border_radius=6)
     pygame.draw.rect(surface, (120, 150, 200), nm_rect, 1, border_radius=6)
@@ -86386,7 +86447,7 @@ while running:
                             return False
                     _kept = _collections.deque(
                         (ev for ev in chat_events if not _matches(ev)),
-                        maxlen=chat_events.maxlen)
+                        )
                     chat_events.clear()
                     chat_events.extend(_kept)
                     chat_tab_scroll[chat_active_tab] = 0

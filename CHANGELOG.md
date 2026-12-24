@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.16.4] — 2026-12-09
+
+### Fixed
+
+- **The Where Is NM box shows Limbus reports again.** The tracker moved, and the Events window now reads it again.
+- **Skillchain damage counts on the DPS panel.** A skillchain's damage goes to whoever closed it, in their total and their DPS, and the panel's **SC** row shows it beside the number of skillchains (**SC#**) once one lands. The encounter log records both for every kill.
+- **Chat no longer loses your conversations during long fights.** Player chat (linkshells, party, tells, say, shout, yell, emotes, Unity and Assist) and everything else (battle lines, buffs, system messages) now each keep their own 2,000 newest lines. However much combat scrolls past, it only ever pushes out older combat, never your chat.
+- **Buff timers show the real time left.** Every buff with a timer, ninjutsu such as Tonko and Monomi and food included, counts down from the expiry the game itself reports, whoever cast it.
+
 ## [1.16.3] — 2026-11-15
 
 ### Added

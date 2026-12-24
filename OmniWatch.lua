@@ -18499,6 +18499,24 @@ local DPS_MAGIC_BURST_MSG= {[252]=true}              -- subset of magic_land
 local DPS_MAGIC_RESIST_MSG = {[85]=true, [283]=true, -- no effect, resisted
                               [284]=true, [654]=true}-- partial resist counts as land at the dmg amount it provided
 
+-- Skillchain damage rides on the closing weapon skill / spell as its added
+-- effect, under these message ids (the same ranges the Skillchains panel uses).
+_OW_DPS_SC_MSG = {}
+for m = 288, 301 do _OW_DPS_SC_MSG[m] = true end
+for m = 385, 397 do _OW_DPS_SC_MSG[m] = true end
+for m = 767, 770 do _OW_DPS_SC_MSG[m] = true end
+
+function _ow_dps_note_sc(src_tag, src_name, t, a)
+    if a.has_add_effect and _OW_DPS_SC_MSG[a.add_effect_message or 0] then
+        _ow_dps_record({
+            src=src_tag, src_name=src_name, kind='sc',
+            target_id=t.id,
+            target_name=_ow_dps_target_name(t.id),
+            value=a.add_effect_param or 0, msg=a.add_effect_message,
+        })
+    end
+end
+
 -- Resolve "is this actor someone we're tracking?" → returns
 -- (src_tag, src_name) or nil if we don't track them. src_tag is one of
 -- 'me', 'pet', or '<party_name>' (also used as src_name in that case).
@@ -18775,6 +18793,7 @@ function _ow_dps_record_action(act)
                             value=0, ws_name=ws_name, msg=msg,
                         })
                     end
+                    _ow_dps_note_sc(src_tag, src_name, t, a)
                 end
             end
         end
@@ -18812,6 +18831,7 @@ function _ow_dps_record_action(act)
                             spell_name=sp_name, msg=msg,
                         })
                     end
+                    _ow_dps_note_sc(src_tag, src_name, t, a)
                 end
             end
         end
@@ -18858,7 +18878,7 @@ function _ow_dps_aggregate(filter)
         if not out[src] then
             out[src] = {
                 white_total = 0, ranged_total = 0, magic_total = 0,
-                ws_total = 0, longest_hit = 0,
+                ws_total = 0, sc_total = 0, skillchains = 0, longest_hit = 0,
                 hits = 0, misses = 0, crits = 0,
                 spells_landed = 0, spells_resisted = 0, magic_bursts = 0,
                 evaded = 0, mob_swings_at = 0,
@@ -18909,6 +18929,9 @@ function _ow_dps_aggregate(filter)
             if (ev.value or 0) > w.best then w.best = ev.value end
             m[ev.ws_name] = w
             ws_per_src[src] = m
+        elseif ev.kind == 'sc' then
+            b.sc_total = b.sc_total + (ev.value or 0)
+            b.skillchains = b.skillchains + 1
         elseif ev.kind == 'magic_land' then
             b.magic_total = b.magic_total + (ev.value or 0)
             b.spells_landed = b.spells_landed + 1
@@ -18923,7 +18946,7 @@ function _ow_dps_aggregate(filter)
         end
         if ev.kind == 'melee_hit' or ev.kind == 'ws'
            or ev.kind == 'magic_land' or ev.kind == 'ranged_hit'
-           or ev.kind == 'pet_melee_hit' then
+           or ev.kind == 'pet_melee_hit' or ev.kind == 'sc' then
             local mm = mob_per_src[src] or {}
             local mname = ev.target_name or '?'
             local r = mm[mname] or {total=0, last_ts=0}
@@ -18950,7 +18973,7 @@ function _ow_dps_metrics(b, cap)
     local evasion = b.mob_swings_at > 0
                     and (b.evaded / b.mob_swings_at) * 100 or 0
     local total_dmg = b.white_total + b.ranged_total
-                      + b.magic_total + b.ws_total
+                      + b.magic_total + b.ws_total + b.sc_total
     local span = 0
     if b.first_ts and b.last_ts and b.last_ts > b.first_ts then
         span = b.last_ts - b.first_ts
@@ -18987,7 +19010,7 @@ function _ow_enc_close(tid)
                 b.ws_total, b.hits, b.misses, b.crits,
                 b.spells_landed, b.spells_resisted,
                 melee_acc, mag_acc, crit_pct,
-                b.longest_hit, total_dmg, dps, 0, 0)
+                b.longest_hit, total_dmg, dps, b.sc_total, b.skillchains)
             for name, w in pairs(ws_per_src[src] or {}) do
                 body[#body + 1] = string.format('ENC_WS|%s|%s|%d|%d|%d',
                     src, name, w.count, w.total, w.best)
@@ -19110,8 +19133,7 @@ function _ow_dps_emit()
             -- Tail fields (optional, older Python ignores; older Lua emits 0):
             -- 19: sc_total (skillchain damage), 20: skillchains (count),
             -- 21: ranged_total (white-damage subtype, broken out from white).
-            -- sc/skillchains aren't tracked in this aggregator yet — emit 0.
-            0, 0, b.ranged_total))
+            b.sc_total, b.skillchains, b.ranged_total))
 
         local ws = ws_per_src[src] or {}
         for name, w in pairs(ws) do
@@ -20946,7 +20968,8 @@ ow_safe_register('incoming chunk', function(id, data)
                 local d_classic = t_classic - now_unix
                 local d_direct  = t_direct - now_unix
                 local d_no_div  = t_no_div - now_unix
-                local d_new     = t_new - now_unix
+                local d_new     = (t_new - now_unix + 4294967296 / 120)
+                                  % (4294967296 / 60) - 4294967296 / 120
                 local bname = (res.buffs[buff_id] and res.buffs[buff_id].en)
                               or ('id=' .. buff_id)
                 ow_chat(207, string.format(
@@ -21008,6 +21031,12 @@ ow_safe_register('incoming chunk', function(id, data)
                 local raw_uint = r1 + r2 * 256 + r3 * 65536 + r4 * 16777216
                 local expiry_unix = raw_uint / 60 + FFXI_EPOCH_2026
                 local secs_remaining = expiry_unix - now_unix
+                -- The raw value is a 32-bit counter at 60 ticks/sec, so it
+                -- wraps to 0 every 2^32/60 seconds (~828.5 days; last on
+                -- 2026-12-14). Fold to the nearest wrap so the epoch above
+                -- never goes stale.
+                local wrap = 4294967296 / 60
+                secs_remaining = (secs_remaining + wrap / 2) % wrap - wrap / 2
                 -- Convert to os.clock() basis since the rest of the
                 -- buff-timer system uses monotonic clock, not wall time.
                 local expires_at_clock = now_clock + secs_remaining
